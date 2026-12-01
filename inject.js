@@ -134,27 +134,70 @@ window.MediaSource.isTypeSupported = function (mimeType) {
   return originalIsTypeSupported(cleaned);
 };
 
+var CFG_KEY = 'ytaf-configuration';
 var QUICK_SKIP_KEY = 'enableQuickSkip';
-var QUICK_SKIP_CONFIG = 'ytaf-configuration';
+var HDR_KEY = 'enableHdr';
+var origJsonParse = JSON.parse;
 
-function isQuickSkipEnabled() {
+function isSettingEnabled(key) {
   try {
-    var config = window.localStorage.getItem(QUICK_SKIP_CONFIG);
-    return !config || !new RegExp('"' + QUICK_SKIP_KEY + '"\\s*:\\s*false').test(config);
+    var config = window.localStorage.getItem(CFG_KEY);
+    return !config || !new RegExp('"' + key + '"\\s*:\\s*false').test(config);
   } catch (e) {
     return true;
   }
 }
 
 try {
-  var quickSkipConfig = window.localStorage.getItem(QUICK_SKIP_CONFIG);
-  var quickSkipSettings = quickSkipConfig ? JSON.parse(quickSkipConfig) : {};
-  if (!quickSkipSettings || typeof quickSkipSettings !== 'object') quickSkipSettings = {};
-  if (typeof quickSkipSettings[QUICK_SKIP_KEY] !== 'boolean') {
-    quickSkipSettings[QUICK_SKIP_KEY] = true;
-    window.localStorage.setItem(QUICK_SKIP_CONFIG, JSON.stringify(quickSkipSettings));
+  var rawCfg = window.localStorage.getItem(CFG_KEY);
+  var parsedCfg = rawCfg ? origJsonParse(rawCfg) : {};
+  if (!parsedCfg || typeof parsedCfg !== 'object') parsedCfg = {};
+  var cfgUpdated = false;
+  if (typeof parsedCfg[QUICK_SKIP_KEY] !== 'boolean') {
+    parsedCfg[QUICK_SKIP_KEY] = true;
+    cfgUpdated = true;
+  }
+  if (typeof parsedCfg[HDR_KEY] !== 'boolean') {
+    parsedCfg[HDR_KEY] = true;
+    cfgUpdated = true;
+  }
+  if (cfgUpdated) {
+    window.localStorage.setItem(CFG_KEY, JSON.stringify(parsedCfg));
   }
 } catch (e) {}
+
+var HDR_MIME_RE = /vp09\.02|vp9\.2|smpte2084|arib-std-b67|bt2020/i;
+var hdrOrigIsSupported = window.MediaSource.isTypeSupported.bind(window.MediaSource);
+
+window.MediaSource.isTypeSupported = function (mimeType) {
+  if (!isSettingEnabled(HDR_KEY) && HDR_MIME_RE.test(String(mimeType))) return false;
+  return hdrOrigIsSupported(mimeType);
+};
+
+function isHdrFormat(format) {
+  if (!format || typeof format !== 'object') return false;
+  return HDR_MIME_RE.test(format.mimeType || '') ||
+    /HDR/i.test(format.qualityLabel || '') ||
+    (format.colorInfo && /2084|B67|2020/i.test(JSON.stringify(format.colorInfo)));
+}
+
+JSON.parse = function () {
+  var result = origJsonParse.apply(this, arguments);
+  try {
+    if (result && result.streamingData &&
+        Array.isArray(result.streamingData.adaptiveFormats) &&
+        !isSettingEnabled(HDR_KEY)) {
+      var formats = result.streamingData.adaptiveFormats;
+      var hasSdr = formats.some(function (format) {
+        return format && format.mimeType && format.mimeType.indexOf('video/') === 0 && !isHdrFormat(format);
+      });
+      if (hasSdr) result.streamingData.adaptiveFormats = formats.filter(function (format) {
+        return !isHdrFormat(format);
+      });
+    }
+  } catch (e) {}
+  return result;
+};
 
 var pressedQuickSkipKeys = {};
 var lastQuickSkipTime = 0;
@@ -233,7 +276,7 @@ function sendQuickSkipPointer(target, type, x) {
 }
 
 function handleQuickSkipKey(event) {
-  if (!isQuickSkipEnabled()) return;
+  if (!isSettingEnabled(QUICK_SKIP_KEY)) return;
   var key = event.keyCode || event.which;
   if (key !== 37 && key !== 39) return;
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -300,18 +343,18 @@ function handleQuickSkipKey(event) {
 document.addEventListener('keydown', handleQuickSkipKey, true);
 document.addEventListener('keyup', handleQuickSkipKey, true);
 
-function createQuickSkipSetting(index) {
-  var enabled = isQuickSkipEnabled();
+function createSetting(title, subtitle, icon, key, index) {
+  var enabled = isSettingEnabled(key);
   return {
     compactLinkRenderer: {
-      title: { simpleText: 'Quick Skip' },
-      subtitle: { simpleText: 'Skip 10s with left/right button' },
-      icon: { iconType: 'SKIP_NEXT' },
+      title: { simpleText: title },
+      subtitle: { simpleText: subtitle },
+      icon: { iconType: icon },
       secondaryIcon: { iconType: enabled ? 'CHECK_BOX' : 'CHECK_BOX_OUTLINE_BLANK' },
       serviceEndpoint: {
         commandExecutorCommand: {
           commands: [
-            { setClientSettingEndpoint: { settingDatas: [{ clientSettingEnum: { item: QUICK_SKIP_KEY }, boolValue: !enabled }] } },
+            { setClientSettingEndpoint: { settingDatas: [{ clientSettingEnum: { item: key }, boolValue: !enabled }] } },
             { customAction: { action: 'SETTINGS_UPDATE', parameters: [index] } }
           ]
         }
@@ -320,29 +363,50 @@ function createQuickSkipSetting(index) {
   };
 }
 
-function addQuickSkipSetting(command) {
+function patchSettingsPopup(command) {
   if (!command || !command.openPopupAction || command.openPopupAction.uniqueId !== 'tt-settings') return;
   var items = command.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer.actionPanel.overlayPanelRenderer.content.overlayPanelItemListRenderer.items;
-  if (!Array.isArray(items) || items.some(function (item) {
+  if (!Array.isArray(items)) return;
+
+  if (!items.some(function (item) {
     return item && item.compactLinkRenderer && item.compactLinkRenderer.title &&
       item.compactLinkRenderer.title.simpleText === 'Quick Skip';
-  })) return;
-  items.push(createQuickSkipSetting(items.length));
+  })) {
+    items.push(createSetting(
+      'Quick Skip',
+      'Skip 10s with left/right button',
+      'SKIP_NEXT',
+      QUICK_SKIP_KEY,
+      items.length
+    ));
+  }
+
+  if (!items.some(function (item) {
+    return item && item.compactLinkRenderer && item.compactLinkRenderer.title &&
+      item.compactLinkRenderer.title.simpleText === 'Allow HDR';
+  })) {
+    items.push(createSetting(
+      'Allow HDR',
+      'Disable if HDR playback stutters',
+      'VIDEO_QUALITY',
+      HDR_KEY,
+      items.length
+    ));
+  }
 }
 
 setInterval(function () {
   if (!window._yttv) return;
   for (var key in window._yttv) {
     var instance = window._yttv[key] && window._yttv[key].instance;
-    if (instance && typeof instance.resolveCommand === 'function' && !instance.resolveCommand._quickSkipHooked) {
-      let original = instance.resolveCommand;
+    if (instance && typeof instance.resolveCommand === 'function' && !instance.resolveCommand._mutubeHooked) {
+      var original = instance.resolveCommand;
       instance.resolveCommand = function (command) {
-        try { addQuickSkipSetting(command); } catch (e) {}
+        try { patchSettingsPopup(command); } catch (e) {}
         return original.apply(this, arguments);
       };
-      instance.resolveCommand._quickSkipHooked = true;
+      instance.resolveCommand._mutubeHooked = true;
     }
   }
 }, 300);
-
 })();
