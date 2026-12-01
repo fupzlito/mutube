@@ -9,6 +9,52 @@
 if (document.mutube) return;
 document.mutube = true;
 
+function forceFullAnimations(env) {
+  if (!env || typeof env !== 'object') return;
+  if (!env.flags) env.flags = {};
+  env.flags.steel_limited_animation = false;
+  env.flags.force_full_animation = true;
+  env.flags.force_memory_saving_mode = false;
+  if (!env.feature_switches) env.feature_switches = {};
+  env.feature_switches.enable_animation = true;
+  env.feature_switches.enable_memory_saving_mode = false;
+  env.feature_switches.supports_lottie_animations = true;
+}
+
+try {
+  var _env = window.environment;
+  forceFullAnimations(_env);
+  Object.defineProperty(window, 'environment', {
+    configurable: true,
+    enumerable: true,
+    get: function () { return _env; },
+    set: function (val) {
+      forceFullAnimations(val);
+      _env = val;
+    }
+  });
+
+  var _tc = window.tectonicConfig;
+  function patchTectonic(tc) {
+    if (!tc || typeof tc !== 'object') return;
+    if (!tc.featureSwitches) tc.featureSwitches = {};
+    tc.featureSwitches.enableAnimation = true;
+    tc.featureSwitches.supportsLottieAnimations = true;
+    tc.featureSwitches.isLimitedMemory = false;
+    tc.featureSwitches.isLimitedAnimation = false;
+  }
+  patchTectonic(_tc);
+  Object.defineProperty(window, 'tectonicConfig', {
+    configurable: true,
+    enumerable: true,
+    get: function () { return _tc; },
+    set: function (val) {
+      patchTectonic(val);
+      _tc = val;
+    }
+  });
+} catch (e) {}
+
 // Cobalt goes straight from readyState "loading" to "complete" without ever firing
 // DOMContentLoaded. TizenTube is injected while still "loading", so its modules that
 // wait for that event (player buttons incl. Speed Controls, extra subtitles) never
