@@ -134,25 +134,35 @@ window.MediaSource.isTypeSupported = function (mimeType) {
   return originalIsTypeSupported(cleaned);
 };
 
-var HDR_CFG_KEY = 'ytaf-configuration';
+var CFG_KEY = 'ytaf-configuration';
+var QUICK_SKIP_KEY = 'enableQuickSkip';
+var HDR_KEY = 'enableHdr';
 var origJsonParse = JSON.parse;
 
-function isHdrEnabled() {
+function isSettingEnabled(key) {
   try {
-    var raw = window.localStorage.getItem(HDR_CFG_KEY);
-    return !raw || !/"enableHdr"\s*:\s*false/.test(raw);
+    var config = window.localStorage.getItem(CFG_KEY);
+    return !config || !new RegExp('"' + key + '"\\s*:\\s*false').test(config);
   } catch (e) {
     return true;
   }
 }
 
 try {
-  var rawCfg = window.localStorage.getItem(HDR_CFG_KEY);
+  var rawCfg = window.localStorage.getItem(CFG_KEY);
   var parsedCfg = rawCfg ? origJsonParse(rawCfg) : {};
   if (!parsedCfg || typeof parsedCfg !== 'object') parsedCfg = {};
-  if (typeof parsedCfg.enableHdr !== 'boolean') {
-    parsedCfg.enableHdr = true;
-    window.localStorage.setItem(HDR_CFG_KEY, JSON.stringify(parsedCfg));
+  var cfgUpdated = false;
+  if (typeof parsedCfg[QUICK_SKIP_KEY] !== 'boolean') {
+    parsedCfg[QUICK_SKIP_KEY] = true;
+    cfgUpdated = true;
+  }
+  if (typeof parsedCfg[HDR_KEY] !== 'boolean') {
+    parsedCfg[HDR_KEY] = true;
+    cfgUpdated = true;
+  }
+  if (cfgUpdated) {
+    window.localStorage.setItem(CFG_KEY, JSON.stringify(parsedCfg));
   }
 } catch (e) {}
 
@@ -160,7 +170,7 @@ var HDR_MIME_RE = /vp09\.02|vp9\.2|smpte2084|arib-std-b67|bt2020/i;
 var hdrOrigIsSupported = window.MediaSource.isTypeSupported.bind(window.MediaSource);
 
 window.MediaSource.isTypeSupported = function (mimeType) {
-  if (!isHdrEnabled() && HDR_MIME_RE.test(String(mimeType))) return false;
+  if (!isSettingEnabled(HDR_KEY) && HDR_MIME_RE.test(String(mimeType))) return false;
   return hdrOrigIsSupported(mimeType);
 };
 
@@ -176,7 +186,7 @@ JSON.parse = function () {
   try {
     if (result && result.streamingData &&
         Array.isArray(result.streamingData.adaptiveFormats) &&
-        !isHdrEnabled()) {
+        !isSettingEnabled(HDR_KEY)) {
       var formats = result.streamingData.adaptiveFormats;
       var hasSdr = formats.some(function (format) {
         return format && format.mimeType && format.mimeType.indexOf('video/') === 0 && !isHdrFormat(format);
@@ -189,18 +199,170 @@ JSON.parse = function () {
   return result;
 };
 
-function createHdrSetting(index) {
-  var enabled = isHdrEnabled();
+var pressedQuickSkipKeys = {};
+var lastQuickSkipTime = 0;
+var quickSkipControlSelector = 'ytlr-player-actions-container, ytlr-progress-bar';
+
+function quickSkipComposedParent(el) {
+  var p = el && el.parentNode;
+  return p && p.nodeType === 11 && p.host ? p.host : p;
+}
+
+function isVisibleFromQuickSkip(el) {
+  if (!el || !el.getClientRects().length) return false;
+  for (var c = el; c && c !== document; c = quickSkipComposedParent(c)) {
+    if (c.nodeType !== 1) continue;
+    var s = window.getComputedStyle(c), op = parseFloat(s.opacity);
+    if (c.getAttribute('aria-hidden') === 'true' ||
+        (c.classList && c.classList.contains('zylon-hidden')) ||
+        s.display === 'none' || s.visibility === 'hidden' || (isFinite(op) && op <= 0)) return false;
+  }
+  return true;
+}
+
+function hasVisibleQuickSkipNode(root, sel) {
+  var list = root.querySelectorAll(sel);
+  for (var i = 0; i < list.length; i++) if (isVisibleFromQuickSkip(list[i])) return true;
+  return false;
+}
+
+function isQuickSkipBlockedByUi(e) {
+  if (document.body && document.body.classList.contains('WEB_PAGE_TYPE_SHORTS')) return true;
+  var paths = e.composedPath ? [e.composedPath()] : [];
+  [document.activeElement, e.target].forEach(function (el) {
+    var path = [];
+    for (; el && el !== document; el = quickSkipComposedParent(el)) if (el.nodeType === 1) path.push(el);
+    paths.push(path);
+  });
+  var relSel = '.ytlr-tile-renderer--focused, ytlr-player-related-videos-container, ytlr-player-related-videos-renderer';
+  var browseSel = 'ytlr-button, ytlr-squeezeback-player, ytlr-tile-renderer, ytlr-guide-item, ytlr-pivot-bar-item, ' + relSel;
+  var dlgSel = '[role="dialog"], [aria-modal="true"], ytlr-popup-container, ytlr-dialog-renderer';
+  var paneSel = '.overlay-panel, ' + dlgSel;
+  // SponsorBlock manual-skip buttons render as YouTube timely-action overlay
+  // buttons (same mechanism as "Skip ads"). The actual DOM element is a
+  // <yt-button-container> with role="button". Block quick-skip while one is
+  // visible so the left/right arrows don't fire instead of activating it.
+  // Regular player controls live inside ytlr-player-actions-container and are
+  // already handled by quickSkipControlSelector, so this won't conflict.
+  var timelySel = 'yt-button-container[role="button"], [class*="timelyAction"], [class*="timely-action"]';
+  var inCtrls = false, inBrowse = false, inPane = false, inTimely = false;
+  for (var p = 0; p < paths.length; p++) {
+    for (var i = 0; i < paths[p].length; i++) {
+      var n = paths[p][i];
+      if (!n || n.nodeType !== 1 || !n.matches || !isVisibleFromQuickSkip(n)) continue;
+      if (n.matches(quickSkipControlSelector)) inCtrls = true;
+      if (n.matches(browseSel)) inBrowse = true;
+      if (n.matches(paneSel)) inPane = true;
+      if (n.matches(timelySel)) inTimely = true;
+    }
+  }
+  if (inBrowse || (inPane && !inCtrls) || inTimely || hasVisibleQuickSkipNode(document, dlgSel + ', ' + relSel + ', ' + timelySel)) return true;
+  var panels = document.querySelectorAll('.overlay-panel');
+  for (var j = 0; j < panels.length; j++) {
+    if (isVisibleFromQuickSkip(panels[j]) &&
+        hasVisibleQuickSkipNode(panels[j], 'button, [role="button"], [tabindex], ytlr-overlay-panel-item-renderer')) return true;
+  }
+  return false;
+}
+
+function sendQuickSkipPointer(target, type, x) {
+  try {
+    target.dispatchEvent(new PointerEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: x,
+      clientY: 0,
+      screenX: x,
+      screenY: 0,
+      pointerId: 1,
+      pointerType: 'touchpad',
+      pressure: type === 'pointerup' ? 0 : 0.5,
+      isPrimary: true
+    }));
+  } catch (e) {}
+}
+
+function handleQuickSkipKey(event) {
+  if (!isSettingEnabled(QUICK_SKIP_KEY)) return;
+  var key = event.keyCode || event.which;
+  if (key !== 37 && key !== 39) return;
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+
+  var dispatchTarget = event.target && event.target.dispatchEvent ? event.target : document;
+  var target = (document.contains && !document.contains(dispatchTarget)) ? document : dispatchTarget;
+
+  if (event.type === 'keyup') {
+    if (pressedQuickSkipKeys[key]) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      delete pressedQuickSkipKeys[key];
+      sendQuickSkipPointer(target, 'pointerup', 0);
+      sendQuickSkipPointer(target, 'pointermove', 0);
+    }
+    return;
+  }
+
+  var video = document.querySelector('video');
+  if (!video || video.paused || video.ended || isQuickSkipBlockedByUi(event)) return;
+
+  var controls = quickSkipControlSelector.split(', ');
+  for (var i = 0; i < controls.length; i++) {
+    var control = document.querySelector(controls[i]);
+    if (control && isVisibleFromQuickSkip(control)) return;
+  }
+
+  var now = Date.now();
+  var state = pressedQuickSkipKeys[key];
+  if (state || event.repeat) {
+    if (!state) state = pressedQuickSkipKeys[key] = { start: now, last: now };
+    if (now - state.start < 400 || now - state.last < 300) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    state.last = now;
+  } else {
+    if (now - lastQuickSkipTime < 200) {
+      pressedQuickSkipKeys[key] = { start: now, last: now };
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    pressedQuickSkipKeys[key] = { start: now, last: now };
+  }
+
+  lastQuickSkipTime = now;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+
+  var x = (key === 37) ? -0.85 : 0.85;
+  sendQuickSkipPointer(target, 'pointerdown', x);
+  sendQuickSkipPointer(target, 'pointermove', x);
+
+  var init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+  target.dispatchEvent(new KeyboardEvent('keydown', init));
+  target.dispatchEvent(new KeyboardEvent('keyup', init));
+
+  sendQuickSkipPointer(target, 'pointerup', x);
+  sendQuickSkipPointer(target, 'pointermove', 0);
+}
+
+document.addEventListener('keydown', handleQuickSkipKey, true);
+document.addEventListener('keyup', handleQuickSkipKey, true);
+
+function createSetting(title, subtitle, icon, key, index) {
+  var enabled = isSettingEnabled(key);
   return {
     compactLinkRenderer: {
-      title: { simpleText: 'Allow HDR' },
-      subtitle: { simpleText: 'Disable if HDR playback stutters' },
-      icon: { iconType: 'VIDEO_QUALITY' },
+      title: { simpleText: title },
+      subtitle: { simpleText: subtitle },
+      icon: { iconType: icon },
       secondaryIcon: { iconType: enabled ? 'CHECK_BOX' : 'CHECK_BOX_OUTLINE_BLANK' },
       serviceEndpoint: {
         commandExecutorCommand: {
           commands: [
-            { setClientSettingEndpoint: { settingDatas: [{ clientSettingEnum: { item: 'enableHdr' }, boolValue: !enabled }] } },
+            { setClientSettingEndpoint: { settingDatas: [{ clientSettingEnum: { item: key }, boolValue: !enabled }] } },
             { customAction: { action: 'SETTINGS_UPDATE', parameters: [index] } }
           ]
         }
@@ -209,27 +371,49 @@ function createHdrSetting(index) {
   };
 }
 
-function patchHdrSettingsPopup(command) {
+function patchSettingsPopup(command) {
   if (!command || !command.openPopupAction || command.openPopupAction.uniqueId !== 'tt-settings') return;
   var items = command.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer.actionPanel.overlayPanelRenderer.content.overlayPanelItemListRenderer.items;
-  if (!Array.isArray(items) || items.some(function (item) {
+  if (!Array.isArray(items)) return;
+
+  if (!items.some(function (item) {
+    return item && item.compactLinkRenderer && item.compactLinkRenderer.title &&
+      item.compactLinkRenderer.title.simpleText === 'Quick Skip';
+  })) {
+    items.push(createSetting(
+      'Quick Skip',
+      'Skip 10s with left/right button',
+      'SKIP_NEXT',
+      QUICK_SKIP_KEY,
+      items.length
+    ));
+  }
+
+  if (!items.some(function (item) {
     return item && item.compactLinkRenderer && item.compactLinkRenderer.title &&
       item.compactLinkRenderer.title.simpleText === 'Allow HDR';
-  })) return;
-  items.push(createHdrSetting(items.length));
+  })) {
+    items.push(createSetting(
+      'Allow HDR',
+      'Disable if HDR playback stutters',
+      'VIDEO_QUALITY',
+      HDR_KEY,
+      items.length
+    ));
+  }
 }
 
 setInterval(function () {
   if (!window._yttv) return;
   for (var key in window._yttv) {
     var instance = window._yttv[key] && window._yttv[key].instance;
-    if (instance && typeof instance.resolveCommand === 'function' && !instance.resolveCommand._hdrHooked) {
+    if (instance && typeof instance.resolveCommand === 'function' && !instance.resolveCommand._mutubeHooked) {
       var original = instance.resolveCommand;
       instance.resolveCommand = function (command) {
-        try { patchHdrSettingsPopup(command); } catch (e) {}
+        try { patchSettingsPopup(command); } catch (e) {}
         return original.apply(this, arguments);
       };
-      instance.resolveCommand._hdrHooked = true;
+      instance.resolveCommand._mutubeHooked = true;
     }
   }
 }, 300);
